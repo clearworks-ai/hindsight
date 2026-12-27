@@ -11,12 +11,18 @@ No request carries tools: reflect's tool calls are replies to a response schema 
 import json
 import types
 from contextlib import asynccontextmanager
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from pydantic import BaseModel
 
-from hindsight_api.engine.llm_interface import OutputTooLongError, ProviderContentPolicyError
+from openai import APIStatusError
+
+from hindsight_api.engine.llm_interface import (
+    OutputTooLongError,
+    ProviderContentPolicyError,
+    ProviderRateLimitResetError,
+)
 from hindsight_api.engine.providers.openai_responses_llm import OpenAIResponsesLLM
 from hindsight_api.engine.providers.tools_via_schema import ResponseSchema, schema_format
 
@@ -48,6 +54,39 @@ def _mock_create(llm, response):
     create = AsyncMock(return_value=response)
     llm._client.responses.create = create
     return create
+
+
+@pytest.mark.asyncio
+async def test_long_retry_after_503_defers_and_shares_provider_cooldown():
+    llm = _make_llm()
+    response = MagicMock()
+    response.status_code = 503
+    response.text = '{"error":{"code":"auth_unavailable"}}'
+    response.headers = {"retry-after": "13000"}
+    error = APIStatusError("provider unavailable", response=response, body={"code": "auth_unavailable"})
+    create = AsyncMock(side_effect=error)
+    llm._client.responses.create = create
+
+    with patch("hindsight_api.engine.providers.openai_responses_llm.asyncio.sleep", new_callable=AsyncMock) as sleep:
+        with pytest.raises(ProviderRateLimitResetError) as first:
+            await llm.call(
+                messages=[{"role": "user", "content": "x"}],
+                scope="retain_extract_facts",
+                max_retries=2,
+                max_backoff=60,
+            )
+
+        with pytest.raises(ProviderRateLimitResetError) as second:
+            await llm.call(
+                messages=[{"role": "user", "content": "y"}],
+                scope="retain_extract_facts",
+                max_retries=2,
+                max_backoff=60,
+            )
+
+    assert create.await_count == 1
+    sleep.assert_not_awaited()
+    assert first.value.retry_at == second.value.retry_at
 
 
 @pytest.mark.asyncio

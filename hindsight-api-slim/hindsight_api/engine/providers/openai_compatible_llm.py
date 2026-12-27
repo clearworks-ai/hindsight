@@ -24,6 +24,7 @@ import io
 import json
 import logging
 import re
+import threading
 import time
 from contextlib import AbstractAsyncContextManager, nullcontext
 from datetime import UTC, datetime, timedelta
@@ -977,23 +978,71 @@ def _rate_limit_retry_at(e: APIStatusError) -> datetime | None:
     return max(retry_candidates, default=None)
 
 
-def _raise_provider_quota_defer(
-    e: APIStatusError, *, provider: str, model: str, scope: str, max_backoff: float
+class _ProviderRetryAfterCooldown:
+    """Share an explicit provider Retry-After pause across this instance's calls."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._retry_at: datetime | None = None
+
+    def record(self, retry_at: datetime) -> None:
+        with self._lock:
+            if self._retry_at is None or retry_at > self._retry_at:
+                self._retry_at = retry_at
+
+    def raise_if_active(self, *, provider: str, model: str, scope: str) -> None:
+        now = datetime.now(UTC)
+        with self._lock:
+            retry_at = self._retry_at
+            if retry_at is not None and retry_at <= now:
+                self._retry_at = None
+                retry_at = None
+        if retry_at is not None:
+            raise ProviderRateLimitResetError(
+                retry_at=retry_at,
+                message=(
+                    f"Provider Retry-After cooldown active ({provider}/{model}, scope={scope}); "
+                    f"retry at {retry_at.isoformat()}"
+                ),
+            )
+
+
+def _raise_provider_defer(
+    e: APIStatusError,
+    *,
+    provider: str,
+    model: str,
+    scope: str,
+    max_backoff: float,
+    cooldown: _ProviderRetryAfterCooldown | None = None,
 ) -> None:
-    if e.status_code != 429:
+    if e.status_code == 429:
+        retry_at = _rate_limit_retry_at(e)
+    elif e.status_code == 503:
+        response = getattr(e, "response", None)
+        headers = getattr(response, "headers", None)
+        retry_after = None if headers is None else headers.get("retry-after") or headers.get("Retry-After")
+        try:
+            retry_at = _parse_retry_after_header(retry_after, datetime.now(UTC))
+        except OverflowError:
+            return
+        if retry_at is not None and retry_at <= datetime.now(UTC):
+            return
+    else:
         return
-    retry_at = _rate_limit_retry_at(e)
     if retry_at is None:
         return
     if (retry_at - datetime.now(UTC)).total_seconds() <= max_backoff:
         return
     summary = _summarize_status_error(e)
-    raise ProviderRateLimitResetError(
+    reason = "Provider unavailable" if e.status_code == 503 else "Provider quota exhausted"
+    defer = ProviderRateLimitResetError(
         retry_at=retry_at,
-        message=(
-            f"Provider quota exhausted ({provider}/{model}, scope={scope}); retry at {retry_at.isoformat()}: {summary}"
-        ),
-    ) from e
+        message=f"{reason} ({provider}/{model}, scope={scope}); retry at {retry_at.isoformat()}: {summary}",
+    )
+    if e.status_code == 503 and cooldown is not None:
+        cooldown.record(retry_at)
+    raise defer from e
 
 
 class OpenAICompatibleLLM(LLMInterface):
@@ -1137,6 +1186,9 @@ class OpenAICompatibleLLM(LLMInterface):
         self.groq_service_tier = groq_service_tier
         self.openai_service_tier = kwargs.get("openai_service_tier")
         self.ollama_num_ctx = _validate_ollama_num_ctx(ollama_num_ctx)
+        # One provider instance serves sibling jobs. Share its explicit Retry-After
+        # without binding state to one event loop.
+        self._provider_retry_after_cooldown = _ProviderRetryAfterCooldown()
         # User-configured extra body params (merged into every API call)
         self._config_extra_body = extra_body or {}
 
@@ -1371,6 +1423,8 @@ class OpenAICompatibleLLM(LLMInterface):
             OutputTooLongError: If output exceeds token limits.
             Exception: Re-raises API errors after retries exhausted.
         """
+        self._provider_retry_after_cooldown.raise_if_active(provider=self.provider, model=self.model, scope=scope)
+
         # Ollama's native /api/chat is the only endpoint that can carry a context
         # window: the OpenAI-compatible handler decodes a fixed field set (model,
         # messages, max_tokens, temperature, seed, top_p, ...) and silently drops
@@ -1719,8 +1773,13 @@ class OpenAICompatibleLLM(LLMInterface):
                 # Diagnostic dump (opt-in) of the exact request behind any 4xx.
                 dump_request_on_4xx(scope=scope, provider=self.provider, model=self.model, err=e, request=call_params)
 
-                _raise_provider_quota_defer(
-                    e, provider=self.provider, model=self.model, scope=scope, max_backoff=max_backoff
+                _raise_provider_defer(
+                    e,
+                    provider=self.provider,
+                    model=self.model,
+                    scope=scope,
+                    max_backoff=max_backoff,
+                    cooldown=self._provider_retry_after_cooldown,
                 )
 
                 # Groq rejects a reply that makes a native tool call when the request

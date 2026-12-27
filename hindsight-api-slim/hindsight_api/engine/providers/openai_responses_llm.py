@@ -63,7 +63,8 @@ from hindsight_api.engine.providers.openai_compatible_headers import with_openai
 # hint). These are module-level utilities, not chat/completions behavior.
 from hindsight_api.engine.providers.openai_compatible_llm import (
     _ensure_json_word_in_user_message,
-    _raise_provider_quota_defer,
+    _ProviderRetryAfterCooldown,
+    _raise_provider_defer,
     _strip_reasoning_tags,
     parse_json_reply,
     record_retried_attempt,
@@ -222,6 +223,7 @@ class OpenAIResponsesLLM(LLMInterface):
             **kwargs: Additional provider-specific parameters (e.g. ``openai_service_tier``).
         """
         super().__init__(provider, api_key, base_url, model, reasoning_effort, **kwargs)
+        self._provider_retry_after_cooldown = _ProviderRetryAfterCooldown()
 
         if not self.api_key:
             raise ValueError(f"API key is required for {self.provider}")
@@ -398,6 +400,7 @@ class OpenAIResponsesLLM(LLMInterface):
         usage is stashed before ``parse`` runs so an error trace can still attach
         real token counts (see #2387).
         """
+        self._provider_retry_after_cooldown.raise_if_active(provider=self.provider, model=self.model, scope=scope)
         last_exception: Exception | None = None
         for attempt in range(max_retries + 1):
             attempt_started = time.perf_counter()
@@ -467,8 +470,13 @@ class OpenAIResponsesLLM(LLMInterface):
                     raise
 
                 dump_request_on_4xx(scope=scope, provider=self.provider, model=self.model, err=e, request=params)
-                _raise_provider_quota_defer(
-                    e, provider=self.provider, model=self.model, scope=scope, max_backoff=max_backoff
+                _raise_provider_defer(
+                    e,
+                    provider=self.provider,
+                    model=self.model,
+                    scope=scope,
+                    max_backoff=max_backoff,
+                    cooldown=self._provider_retry_after_cooldown,
                 )
 
                 last_exception = e
