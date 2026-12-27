@@ -20,13 +20,18 @@ Features:
 """
 
 import asyncio
+import hashlib
 import io
 import json
 import logging
+import math
 import re
 import threading
 import time
+from collections import OrderedDict
+from collections.abc import Mapping
 from contextlib import AbstractAsyncContextManager, nullcontext
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from email.utils import parsedate_to_datetime
 from types import SimpleNamespace
@@ -882,17 +887,31 @@ def _parse_retry_after_header(value: str | None, now: datetime) -> datetime | No
     try:
         seconds = float(raw)
     except ValueError:
-        seconds = -1.0
-    if seconds >= 0:
-        return now + timedelta(seconds=seconds)
+        seconds = None
+    if seconds is not None:
+        return _datetime_after_seconds(now, seconds)
 
     try:
         parsed = parsedate_to_datetime(raw)
     except (TypeError, ValueError, IndexError, OverflowError):
         return None
+    if parsed is None:
+        return None
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=UTC)
-    return parsed.astimezone(UTC)
+    try:
+        return parsed.astimezone(UTC)
+    except (ValueError, OverflowError):
+        return None
+
+
+def _datetime_after_seconds(now: datetime, seconds: float | int) -> datetime | None:
+    try:
+        if not math.isfinite(seconds) or seconds < 0:
+            return None
+        return now + timedelta(seconds=seconds)
+    except (OverflowError, ValueError):
+        return None
 
 
 def _parse_reset_at_datetime(value: str) -> datetime | None:
@@ -929,14 +948,13 @@ def _rate_limit_retry_at(e: APIStatusError) -> datetime | None:
         # Requests, tokens, and longer body-reported quotas are independent
         # budgets. Collect every future reset so a full/near-full header budget
         # cannot hide a longer daily or usage-cap window reported in the body.
-        reset_seconds: list[float] = []
         for key in ("x-ratelimit-reset-requests", "x-ratelimit-reset-tokens"):
             if key in headers:
                 seconds = _parse_go_duration_seconds(headers[key])
                 if seconds is not None and seconds > 0:
-                    reset_seconds.append(seconds)
-        if reset_seconds:
-            retry_candidates.append(now + timedelta(seconds=max(reset_seconds)))
+                    retry_at = _datetime_after_seconds(now, seconds)
+                    if retry_at is not None:
+                        retry_candidates.append(retry_at)
 
     body_text = _status_error_body_text(e)
     body_retry_at: datetime | None = None
@@ -951,7 +969,7 @@ def _rate_limit_retry_at(e: APIStatusError) -> datetime | None:
         # is what the gateway's own client libraries read.
         seconds = _retry_after_seconds_in_body(e)
         if seconds is not None:
-            body_retry_at = now + timedelta(seconds=seconds)
+            body_retry_at = _datetime_after_seconds(now, seconds)
 
     if body_retry_at is None:
         window_match = _RATE_LIMIT_WINDOW_RE.search(body_text)
@@ -966,8 +984,8 @@ def _rate_limit_retry_at(e: APIStatusError) -> datetime | None:
                 seconds = amount * 3600
             else:
                 seconds = amount * 86400
-            retry_at = now + timedelta(seconds=seconds)
-            if retry_at > now:
+            retry_at = _datetime_after_seconds(now, seconds)
+            if retry_at is not None and retry_at > now:
                 body_retry_at = retry_at
 
     # Retry-After is an explicit server instruction and must not be extended
@@ -978,33 +996,103 @@ def _rate_limit_retry_at(e: APIStatusError) -> datetime | None:
     return max(retry_candidates, default=None)
 
 
+@dataclass(frozen=True)
+class _ProviderRetryAfterPause:
+    retry_at: datetime
+    # Local expiry must keep moving forward when the system wall clock changes.
+    monotonic_deadline: float
+
+
+# At capacity an active least-recently-used pause can be evicted, admitting a new probe.
+_MAX_PROVIDER_RETRY_AFTER_PAUSES = 256
+
+
 class _ProviderRetryAfterCooldown:
-    """Share an explicit provider Retry-After pause across this instance's calls."""
+    """Bounded process-local pauses keyed by the effective provider account target."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        self._retry_at: datetime | None = None
+        self._pauses: OrderedDict[str, _ProviderRetryAfterPause] = OrderedDict()
 
-    def record(self, retry_at: datetime) -> None:
+    def record(self, key: str, retry_at: datetime) -> None:
+        remaining = (retry_at - datetime.now(UTC)).total_seconds()
+        if remaining <= 0:
+            return
+        pause = _ProviderRetryAfterPause(retry_at, time.monotonic() + remaining)
         with self._lock:
-            if self._retry_at is None or retry_at > self._retry_at:
-                self._retry_at = retry_at
+            self._expire(time.monotonic())
+            existing = self._pauses.get(key)
+            if existing is not None and existing.monotonic_deadline >= pause.monotonic_deadline:
+                self._pauses.move_to_end(key)
+                return
+            self._pauses[key] = pause
+            self._pauses.move_to_end(key)
+            while len(self._pauses) > _MAX_PROVIDER_RETRY_AFTER_PAUSES:
+                self._pauses.popitem(last=False)
 
-    def raise_if_active(self, *, provider: str, model: str, scope: str) -> None:
-        now = datetime.now(UTC)
+    def raise_if_active(self, key: str, *, provider: str, model: str, scope: str) -> None:
         with self._lock:
-            retry_at = self._retry_at
-            if retry_at is not None and retry_at <= now:
-                self._retry_at = None
-                retry_at = None
-        if retry_at is not None:
+            self._expire(time.monotonic())
+            pause = self._pauses.get(key)
+            if pause is not None:
+                self._pauses.move_to_end(key)
+        if pause is not None:
             raise ProviderRateLimitResetError(
-                retry_at=retry_at,
+                retry_at=pause.retry_at,
                 message=(
                     f"Provider Retry-After cooldown active ({provider}/{model}, scope={scope}); "
-                    f"retry at {retry_at.isoformat()}"
+                    f"retry at {pause.retry_at.isoformat()}"
                 ),
             )
+
+    def _expire(self, now: float) -> None:
+        for key, pause in tuple(self._pauses.items()):
+            if pause.monotonic_deadline <= now:
+                del self._pauses[key]
+
+
+_PROVIDER_RETRY_AFTER_COOLDOWN = _ProviderRetryAfterCooldown()
+
+
+def _provider_retry_after_key(
+    *,
+    provider: str,
+    endpoint: str,
+    model: str,
+    api_key: str,
+    default_headers: Mapping[str, str] | None,
+) -> str:
+    from hindsight_api.extensions.llm_request import current_llm_request_overrides
+
+    overrides = current_llm_request_overrides()
+    effective_api_key = overrides.api_key if overrides is not None and overrides.api_key is not None else api_key
+    headers: dict[str, str] = {}
+    for name, value in (default_headers or {}).items():
+        headers[name.casefold()] = value
+    if overrides is not None:
+        for name, value in overrides.headers.items():
+            headers[name.casefold()] = value
+    identity = json.dumps(
+        [provider, endpoint, model, effective_api_key, sorted(headers.items())],
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(identity.encode()).hexdigest()
+
+
+def _retry_after_header_at(e: APIStatusError) -> datetime | None:
+    headers = getattr(getattr(e, "response", None), "headers", None)
+    if headers is None:
+        return None
+    retry_after = headers.get("retry-after") or headers.get("Retry-After")
+    return _parse_retry_after_header(retry_after, datetime.now(UTC))
+
+
+def _retry_after_header_wait(e: APIStatusError) -> float:
+    retry_at = _retry_after_header_at(e)
+    if retry_at is None:
+        return 0.0
+    return max(0.0, (retry_at - datetime.now(UTC)).total_seconds())
 
 
 def _raise_provider_defer(
@@ -1014,25 +1102,20 @@ def _raise_provider_defer(
     model: str,
     scope: str,
     max_backoff: float,
-    cooldown: _ProviderRetryAfterCooldown | None = None,
+    cooldown: _ProviderRetryAfterCooldown,
+    cooldown_key: str,
 ) -> None:
     if e.status_code == 429:
         retry_at = _rate_limit_retry_at(e)
     elif e.status_code == 503:
-        response = getattr(e, "response", None)
-        headers = getattr(response, "headers", None)
-        retry_after = None if headers is None else headers.get("retry-after") or headers.get("Retry-After")
-        try:
-            retry_at = _parse_retry_after_header(retry_after, datetime.now(UTC))
-        except OverflowError:
-            return
+        retry_at = _retry_after_header_at(e)
         if retry_at is not None and retry_at <= datetime.now(UTC):
             return
     else:
         return
     if retry_at is None:
         return
-    if (retry_at - datetime.now(UTC)).total_seconds() <= max_backoff:
+    if e.status_code == 429 and (retry_at - datetime.now(UTC)).total_seconds() <= max_backoff:
         return
     summary = _summarize_status_error(e)
     reason = "Provider unavailable" if e.status_code == 503 else "Provider quota exhausted"
@@ -1040,8 +1123,8 @@ def _raise_provider_defer(
         retry_at=retry_at,
         message=f"{reason} ({provider}/{model}, scope={scope}); retry at {retry_at.isoformat()}: {summary}",
     )
-    if e.status_code == 503 and cooldown is not None:
-        cooldown.record(retry_at)
+    if e.status_code == 503:
+        cooldown.record(cooldown_key, retry_at)
     raise defer from e
 
 
@@ -1186,9 +1269,6 @@ class OpenAICompatibleLLM(LLMInterface):
         self.groq_service_tier = groq_service_tier
         self.openai_service_tier = kwargs.get("openai_service_tier")
         self.ollama_num_ctx = _validate_ollama_num_ctx(ollama_num_ctx)
-        # One provider instance serves sibling jobs. Share its explicit Retry-After
-        # without binding state to one event loop.
-        self._provider_retry_after_cooldown = _ProviderRetryAfterCooldown()
         # User-configured extra body params (merged into every API call)
         self._config_extra_body = extra_body or {}
 
@@ -1206,11 +1286,14 @@ class OpenAICompatibleLLM(LLMInterface):
         if self.provider == "openrouter":
             default_headers = with_openrouter_attribution(default_headers)
 
+        self._retry_after_headers = with_openai_compatible_user_agent(default_headers)
+        self._retry_after_endpoint = self.base_url
+
         # Create OpenAI client — extract query params from base_url (e.g. Azure api-version)
         client_kwargs: dict[str, Any] = {
             "api_key": openai_api_key(self.api_key),
             "max_retries": 0,
-            "default_headers": with_openai_compatible_user_agent(default_headers),
+            "default_headers": self._retry_after_headers,
         }
         if self.base_url:
             parsed = urlparse(self.base_url)
@@ -1423,8 +1506,6 @@ class OpenAICompatibleLLM(LLMInterface):
             OutputTooLongError: If output exceeds token limits.
             Exception: Re-raises API errors after retries exhausted.
         """
-        self._provider_retry_after_cooldown.raise_if_active(provider=self.provider, model=self.model, scope=scope)
-
         # Ollama's native /api/chat is the only endpoint that can carry a context
         # window: the OpenAI-compatible handler decodes a fixed field set (model,
         # messages, max_tokens, temperature, seed, top_p, ...) and silently drops
@@ -1449,6 +1530,17 @@ class OpenAICompatibleLLM(LLMInterface):
                 scope=scope,
                 attempt_context=attempt_context,
             )
+
+        cooldown_key = _provider_retry_after_key(
+            provider=self.provider,
+            endpoint=self._retry_after_endpoint,
+            model=self.model,
+            api_key=self.api_key,
+            default_headers=self._retry_after_headers,
+        )
+        _PROVIDER_RETRY_AFTER_COOLDOWN.raise_if_active(
+            cooldown_key, provider=self.provider, model=self.model, scope=scope
+        )
 
         start_time = time.perf_counter()
 
@@ -1579,6 +1671,9 @@ class OpenAICompatibleLLM(LLMInterface):
             try:
                 if response_format is not None:
                     async with attempt_context() if attempt_context is not None else nullcontext():
+                        _PROVIDER_RETRY_AFTER_COOLDOWN.raise_if_active(
+                            cooldown_key, provider=self.provider, model=self.model, scope=scope
+                        )
                         set_stage(f"llm.{self.provider}.{scope}.attempt={attempt + 1}/{max_retries + 1}")
                         # Wall-clock cap: the SDK's timeout is per phase and its read timeout restarts
                         # on every byte, so an upstream trickling keep-alive whitespace never trips it
@@ -1650,6 +1745,9 @@ class OpenAICompatibleLLM(LLMInterface):
                         raise
                 else:
                     async with attempt_context() if attempt_context is not None else nullcontext():
+                        _PROVIDER_RETRY_AFTER_COOLDOWN.raise_if_active(
+                            cooldown_key, provider=self.provider, model=self.model, scope=scope
+                        )
                         set_stage(f"llm.{self.provider}.{scope}.attempt={attempt + 1}/{max_retries + 1}")
                         response = await asyncio.wait_for(
                             self._request_client().chat.completions.create(**call_params), timeout=self.timeout
@@ -1779,7 +1877,8 @@ class OpenAICompatibleLLM(LLMInterface):
                     model=self.model,
                     scope=scope,
                     max_backoff=max_backoff,
-                    cooldown=self._provider_retry_after_cooldown,
+                    cooldown=_PROVIDER_RETRY_AFTER_COOLDOWN,
+                    cooldown_key=cooldown_key,
                 )
 
                 # Groq rejects a reply that makes a native tool call when the request
@@ -1856,7 +1955,8 @@ class OpenAICompatibleLLM(LLMInterface):
                         error=e,
                         started=attempt_started,
                     )
-                    await asyncio.sleep(jittered_backoff(attempt, initial_backoff, max_backoff))
+                    backoff = jittered_backoff(attempt, initial_backoff, max_backoff)
+                    await asyncio.sleep(max(backoff, _retry_after_header_wait(e)))
                 else:
                     logger.error(
                         f"API error after {max_retries + 1} attempts ({self.provider}/{self.model}, "

@@ -8,21 +8,22 @@ No request carries tools: reflect's tool calls are replies to a response schema 
 ``tools_via_schema``), so the strict ``text.format`` path is what they go through.
 """
 
+import asyncio
 import json
 import types
 from contextlib import asynccontextmanager
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from pydantic import BaseModel
-
 from openai import APIStatusError
+from pydantic import BaseModel
 
 from hindsight_api.engine.llm_interface import (
     OutputTooLongError,
     ProviderContentPolicyError,
     ProviderRateLimitResetError,
 )
+from hindsight_api.engine.providers import openai_compatible_llm as provider_module
 from hindsight_api.engine.providers.openai_responses_llm import OpenAIResponsesLLM
 from hindsight_api.engine.providers.tools_via_schema import ResponseSchema, schema_format
 
@@ -56,16 +57,26 @@ def _mock_create(llm, response):
     return create
 
 
+@pytest.fixture(autouse=True)
+def _isolate_process_cooldowns(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        provider_module, "_PROVIDER_RETRY_AFTER_COOLDOWN", provider_module._ProviderRetryAfterCooldown()
+    )
+
+
 @pytest.mark.asyncio
 async def test_long_retry_after_503_defers_and_shares_provider_cooldown():
     llm = _make_llm()
+    peer = _make_llm()
     response = MagicMock()
     response.status_code = 503
     response.text = '{"error":{"code":"auth_unavailable"}}'
     response.headers = {"retry-after": "13000"}
     error = APIStatusError("provider unavailable", response=response, body={"code": "auth_unavailable"})
     create = AsyncMock(side_effect=error)
+    peer_create = AsyncMock(side_effect=error)
     llm._client.responses.create = create
+    peer._client.responses.create = peer_create
 
     with patch("hindsight_api.engine.providers.openai_responses_llm.asyncio.sleep", new_callable=AsyncMock) as sleep:
         with pytest.raises(ProviderRateLimitResetError) as first:
@@ -77,16 +88,108 @@ async def test_long_retry_after_503_defers_and_shares_provider_cooldown():
             )
 
         with pytest.raises(ProviderRateLimitResetError) as second:
-            await llm.call(
+            await peer.call(
                 messages=[{"role": "user", "content": "y"}],
-                scope="retain_extract_facts",
+                scope="consolidation",
                 max_retries=2,
                 max_backoff=60,
             )
 
     assert create.await_count == 1
+    assert peer_create.await_count == 0
     sleep.assert_not_awaited()
     assert first.value.retry_at == second.value.retry_at
+
+
+@pytest.mark.asyncio
+async def test_in_flight_success_does_not_clear_shared_retry_after_cooldown():
+    in_flight = _make_llm()
+    publisher = _make_llm()
+    later = _make_llm()
+    request_started = asyncio.Event()
+    release_success = asyncio.Event()
+    later_create = AsyncMock()
+
+    async def slow_success(_params):
+        request_started.set()
+        await release_success.wait()
+        return types.SimpleNamespace(usage=None)
+
+    response = MagicMock()
+    response.status_code = 503
+    response.text = "provider unavailable"
+    response.headers = {"retry-after": "13000"}
+    error = APIStatusError("provider unavailable", response=response, body={"code": "unavailable"})
+    in_flight._create_response = slow_success
+    publisher._create_response = AsyncMock(side_effect=error)
+    later._create_response = later_create
+
+    async def run(llm):
+        return await llm._run_with_retries(
+            {"input": []},
+            scope="retain",
+            parse=lambda _response: "success",
+            max_retries=0,
+            initial_backoff=1,
+            max_backoff=60,
+        )
+
+    success = asyncio.create_task(run(in_flight))
+    await request_started.wait()
+    try:
+        with pytest.raises(ProviderRateLimitResetError):
+            await run(publisher)
+    finally:
+        release_success.set()
+
+    assert await success == "success"
+    with pytest.raises(ProviderRateLimitResetError):
+        await run(later)
+    later_create.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_queued_responses_attempt_rechecks_cooldown_after_permit():
+    queued = _make_llm()
+    publisher = _make_llm()
+    queued_create = AsyncMock()
+    response = MagicMock()
+    response.status_code = 503
+    response.text = "provider unavailable"
+    response.headers = {"retry-after": "13000"}
+    publisher_create = AsyncMock(
+        side_effect=APIStatusError("provider unavailable", response=response, body={"code": "unavailable"})
+    )
+    queued._client.responses.create = queued_create
+    publisher._client.responses.create = publisher_create
+    permit_requested = asyncio.Event()
+    permit_released = asyncio.Event()
+
+    @asynccontextmanager
+    async def queued_permit():
+        permit_requested.set()
+        await permit_released.wait()
+        yield
+
+    queued_call = asyncio.create_task(
+        queued.call(
+            messages=[{"role": "user", "content": "queued"}],
+            max_retries=0,
+            attempt_context=queued_permit,
+        )
+    )
+    await permit_requested.wait()
+    try:
+        with pytest.raises(ProviderRateLimitResetError):
+            await publisher.call(messages=[{"role": "user", "content": "publish"}], max_retries=0)
+    finally:
+        permit_released.set()
+
+    with pytest.raises(ProviderRateLimitResetError):
+        await queued_call
+
+    publisher_create.assert_awaited_once()
+    queued_create.assert_not_awaited()
 
 
 @pytest.mark.asyncio

@@ -56,6 +56,7 @@ from hindsight_api.engine.llm_interface import (
 )
 from hindsight_api.engine.llm_trace import LLMResponseUsage, stash_response_usage
 from hindsight_api.engine.llm_transport import build_sdk_timeout, describe_llm_error
+from hindsight_api.engine.providers import openai_compatible_llm
 from hindsight_api.engine.providers.llm_debug import dump_request_on_4xx
 from hindsight_api.engine.providers.openai_compatible_headers import with_openai_compatible_user_agent
 
@@ -63,8 +64,9 @@ from hindsight_api.engine.providers.openai_compatible_headers import with_openai
 # hint). These are module-level utilities, not chat/completions behavior.
 from hindsight_api.engine.providers.openai_compatible_llm import (
     _ensure_json_word_in_user_message,
-    _ProviderRetryAfterCooldown,
+    _provider_retry_after_key,
     _raise_provider_defer,
+    _retry_after_header_wait,
     _strip_reasoning_tags,
     parse_json_reply,
     record_retried_attempt,
@@ -223,8 +225,6 @@ class OpenAIResponsesLLM(LLMInterface):
             **kwargs: Additional provider-specific parameters (e.g. ``openai_service_tier``).
         """
         super().__init__(provider, api_key, base_url, model, reasoning_effort, **kwargs)
-        self._provider_retry_after_cooldown = _ProviderRetryAfterCooldown()
-
         if not self.api_key:
             raise ValueError(f"API key is required for {self.provider}")
 
@@ -233,6 +233,7 @@ class OpenAIResponsesLLM(LLMInterface):
         self.openai_service_tier = kwargs.get("openai_service_tier")
         self._config_extra_body = extra_body or {}
         self.default_headers = default_headers
+        self._retry_after_headers = with_openai_compatible_user_agent(self.default_headers)
         self.timeout = timeout or get_config().llm_timeout
         # Resolved once: base_url never changes after construction, and a typo
         # in the mode should fail at startup, not on the first call.
@@ -242,10 +243,11 @@ class OpenAIResponsesLLM(LLMInterface):
 
         # Manual retries (max_retries=0). Extract query params from base_url so an
         # Azure-style ``?api-version=`` is forwarded as a default query param.
+        self._retry_after_endpoint = self.base_url
         client_kwargs: dict[str, Any] = {
             "api_key": openai_api_key(self.api_key),
             "max_retries": 0,
-            "default_headers": with_openai_compatible_user_agent(self.default_headers),
+            "default_headers": self._retry_after_headers,
         }
         if self.base_url:
             parsed = urlparse(self.base_url)
@@ -400,12 +402,24 @@ class OpenAIResponsesLLM(LLMInterface):
         usage is stashed before ``parse`` runs so an error trace can still attach
         real token counts (see #2387).
         """
-        self._provider_retry_after_cooldown.raise_if_active(provider=self.provider, model=self.model, scope=scope)
+        cooldown_key = _provider_retry_after_key(
+            provider=self.provider,
+            endpoint=self._retry_after_endpoint,
+            model=self.model,
+            api_key=self.api_key,
+            default_headers=self._retry_after_headers,
+        )
+        openai_compatible_llm._PROVIDER_RETRY_AFTER_COOLDOWN.raise_if_active(
+            cooldown_key, provider=self.provider, model=self.model, scope=scope
+        )
         last_exception: Exception | None = None
         for attempt in range(max_retries + 1):
             attempt_started = time.perf_counter()
             try:
                 async with attempt_context() if attempt_context is not None else nullcontext():
+                    openai_compatible_llm._PROVIDER_RETRY_AFTER_COOLDOWN.raise_if_active(
+                        cooldown_key, provider=self.provider, model=self.model, scope=scope
+                    )
                     set_stage(f"llm.{self.provider}.{scope}.attempt={attempt + 1}/{max_retries + 1}")
                     # Wall-clock cap: the SDK's timeout is per phase and its read timeout restarts
                     # on every byte, so an upstream trickling keep-alive whitespace never trips it
@@ -476,7 +490,8 @@ class OpenAIResponsesLLM(LLMInterface):
                     model=self.model,
                     scope=scope,
                     max_backoff=max_backoff,
-                    cooldown=self._provider_retry_after_cooldown,
+                    cooldown=openai_compatible_llm._PROVIDER_RETRY_AFTER_COOLDOWN,
+                    cooldown_key=cooldown_key,
                 )
 
                 last_exception = e
@@ -493,7 +508,8 @@ class OpenAIResponsesLLM(LLMInterface):
                         error=e,
                         started=attempt_started,
                     )
-                    await asyncio.sleep(jittered_backoff(attempt, initial_backoff, max_backoff))
+                    backoff = jittered_backoff(attempt, initial_backoff, max_backoff)
+                    await asyncio.sleep(max(backoff, _retry_after_header_wait(e)))
                     continue
                 logger.error(
                     f"API error after {max_retries + 1} attempts "
